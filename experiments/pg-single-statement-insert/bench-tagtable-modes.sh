@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Median msg/s of the tagged (2 tags per event) tag-table perf specs for one database.
-# Usage: bench-tagtable-modes.sh <postgres|sqlserver|sqlite> <outdir>
-# Every result comes from its own process and, for PostgreSQL and SQL Server, its own container.
+# Usage: bench-tagtable-modes.sh <postgres|sqlserver|sqlite|firebird> <outdir>
+# Every result comes from its own process and, for PostgreSQL, SQL Server and Firebird, its own container.
 # Keep it that way: running a spec's tests in one shared process inflated some results (SQLite off
 # PersistAll about 22,700 msg/s instead of about 6,100), so those numbers are not comparable.
 # Pass 2 runs the specs in reverse order. AKKA_PERSISTENCE_SQL_BENCH_ITERATIONS defaults to 21 here.
@@ -10,7 +10,11 @@ DB="$1"; OUT="$2"
 export AKKA_PERSISTENCE_SQL_BENCH_ITERATIONS="${AKKA_PERSISTENCE_SQL_BENCH_ITERATIONS:-21}"
 PASSES="${PASSES:-1 2}"
 TESTS="${TESTS:-PersistAll PersistAllAsync PersistGroup100 Persist}"
+# CLEAN_OUT=1 prints the summary at the end and then deletes the output directory (logs included).
 mkdir -p "$OUT"
+if [ "${CLEAN_OUT:-0}" = 1 ]; then
+  trap 'echo "--- summary ---"; cat "$OUT/$DB.txt" 2>/dev/null; rm -rf "$OUT"' EXIT
+fi
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 BENCH=src/Akka.Persistence.Sql.Benchmark.Tests/Akka.Persistence.Sql.Benchmark.Tests.csproj
 case "$DB" in
@@ -23,6 +27,9 @@ case "$DB" in
     SPECS=("" AsQueryable AsQueryableTagsAsJson AsQueryableParameterized AsQueryableParameterizedTagsAsJson) ;;
   sqlite)
     PREFIX=Sqlite.MsSqliteLinq2DbTagTable
+    SPECS=("" AsQueryable AsQueryableParameterized) ;;
+  firebird)
+    PREFIX=Firebird.FirebirdSqlTagTable
     SPECS=("" AsQueryable AsQueryableParameterized) ;;
   *) echo "unknown database: $DB" >&2; exit 2 ;;
 esac
