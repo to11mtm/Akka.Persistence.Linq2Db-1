@@ -39,6 +39,9 @@ public abstract class TagTableFastInsertSpecBase : Akka.TestKit.Xunit.TestKit
     /// <summary>LinqToDB's BulkCopy parameter limit for the provider under test.</summary>
     protected abstract int ProviderMaxParameters { get; }
 
+    /// <summary>Maximum rows the provider accepts in one insert command, when that limit is lower than the parameter limit implies.</summary>
+    protected virtual int MaxRowsPerCommand => int.MaxValue;
+
     /// <summary>
     /// A parameter limit above <see cref="ProviderMaxParameters"/> that the database under test accepts,
     /// or <c>null</c> when there is no headroom (e.g. SQL Server's hard limit of 2100).
@@ -104,7 +107,7 @@ public abstract class TagTableFastInsertSpecBase : Akka.TestKit.Xunit.TestKit
         WriteSize size)
     {
         var parametersPerRow = BaseByteArrayJournalDao.JournalInsertParametersPerRow(mode, writerUuid);
-        var rowsPerCommand = ProviderMaxParameters / parametersPerRow;
+        var rowsPerCommand = Math.Min(MaxRowsPerCommand, ProviderMaxParameters / parametersPerRow);
         var events = size switch
         {
             WriteSize.ExactlyOneCommand => rowsPerCommand,
@@ -190,7 +193,7 @@ public abstract class TagTableFastInsertSpecBase : Akka.TestKit.Xunit.TestKit
     public async Task Configured_max_parameters_lowers_rows_per_command(TagTableQueryableInsertMode mode)
     {
         const int maxParameters = 70;
-        var rowsPerCommand = maxParameters / BaseByteArrayJournalDao.JournalInsertParametersPerRow(mode, true);
+        var rowsPerCommand = Math.Min(MaxRowsPerCommand, maxParameters / BaseByteArrayJournalDao.JournalInsertParametersPerRow(mode, true));
         await using var fixture = await Fixture.Create(this, mode, writerUuid: true, maxParameters: maxParameters);
 
         var result = await fixture.WriteAtomic("pid", 1, 95).WaitAsync(Deadline);
@@ -405,7 +408,7 @@ public abstract class TagTableFastInsertSpecBase : Akka.TestKit.Xunit.TestKit
     public async Task Failure_in_a_later_command_rolls_back_the_whole_atomic_write(TagTableQueryableInsertMode mode)
     {
         // The conflicting row is the first row of the third command.
-        var rowsPerCommand = ProviderMaxParameters / BaseByteArrayJournalDao.JournalInsertParametersPerRow(mode, true);
+        var rowsPerCommand = Math.Min(MaxRowsPerCommand, ProviderMaxParameters / BaseByteArrayJournalDao.JournalInsertParametersPerRow(mode, true));
         var conflictingSequenceNr = rowsPerCommand * 2L + 1;
         await using var fixture = await Fixture.Create(this, mode, writerUuid: true);
         Assert.Null(await fixture.WriteAtomic("pid", conflictingSequenceNr, 1).WaitAsync(Deadline));
