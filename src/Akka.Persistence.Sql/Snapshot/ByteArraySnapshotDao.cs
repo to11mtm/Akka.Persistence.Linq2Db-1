@@ -443,6 +443,9 @@ namespace Akka.Persistence.Sql.Snapshot
             {
                 await connection.CreateTableAsync<LongSnapshotRow>(TableOptions.CreateIfNotExists, footer);
             }
+
+            if (connection.IsFirebird)
+                await connection.EnsureFirebirdIndexesAsync(FirebirdIndexes.ForSnapshots(_snapshotConfig));
         }
 
         public void Dispose()

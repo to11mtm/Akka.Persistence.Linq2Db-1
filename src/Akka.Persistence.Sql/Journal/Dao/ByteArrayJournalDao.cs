@@ -43,11 +43,15 @@ namespace Akka.Persistence.Sql.Journal.Dao
 
             var journalFooter = JournalConfig.GenerateJournalFooter();
             await connection.CreateTableAsync<JournalRow>(TableOptions.CreateIfNotExists, journalFooter, token);
+            if (connection.IsFirebird)
+                await connection.EnsureFirebirdIndexesAsync(FirebirdIndexes.ForJournal(JournalConfig), token);
 
             if (JournalConfig.PluginConfig.TagMode is not TagMode.Csv)
             {
                 var tagFooter = JournalConfig.GenerateTagFooter();
                 await connection.CreateTableAsync<JournalTagRow>(TableOptions.CreateIfNotExists, tagFooter, token);
+                if (connection.IsFirebird)
+                    await connection.EnsureFirebirdIndexesAsync(FirebirdIndexes.ForTags(JournalConfig), token);
             }
 
             if (JournalConfig.DaoConfig.SqlCommonCompatibilityMode)

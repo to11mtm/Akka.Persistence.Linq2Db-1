@@ -439,7 +439,8 @@ namespace Akka.Persistence.Sql.Journal.Dao
                 GetAsQueryableInsertMaxParameters(connection) - (_unnestTags ? UnnestTagParameters : 0));
             var parametersPerRow = _journalInsertParametersPerRow;
             // The parameter check below never lets a command hold more rows than this.
-            var rowLimit = Math.Min(xs.Length, Math.Max(1, maxParameters / parametersPerRow));
+            var maxRows = connection.MaxRowsPerQueryableInsert;
+            var rowLimit = Math.Min(xs.Length, Math.Min(maxRows, Math.Max(1, maxParameters / parametersPerRow)));
             var currRows = 0;
             var currParameters = 0;
             var currBytes = 0;
@@ -457,7 +458,8 @@ namespace Akka.Persistence.Sql.Journal.Dao
                         ? parametersPerRow + journalRow.TagArray.Length * _tagInsertParametersPerRow
                         : parametersPerRow;
                     if (currRows > 0 &&
-                        (currParameters + rowParameters > maxParameters ||
+                        (currRows >= maxRows ||
+                         currParameters + rowParameters > maxParameters ||
                          journalRow.Message.Length * 2 + currBytes > roundTripByteLimit))
                     {
                         await FlushFastInsert(connection, insertList, currRows, tagDict, token);

@@ -42,12 +42,41 @@ namespace Akka.Persistence.Sql.Db
 
         public bool UseDateTime { get; }
 
+        internal bool IsFirebird => DataProvider.Name.StartsWith(LinqToDB.ProviderName.Firebird, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Maximum rows in one AsQueryable insert command. LinqToDB renders each row as its own select,
+        /// and Firebird allows at most 256 relation contexts in a statement.
+        /// </summary>
+        internal int MaxRowsPerQueryableInsert => IsFirebird ? 250 : int.MaxValue;
+
+        /// <summary>
+        /// Firebird cannot batch several DDL statements into the CREATE TABLE command the way the other
+        /// providers do with a statement footer, so the indexes are created one statement at a time.
+        /// </summary>
+        internal async Task EnsureFirebirdIndexesAsync(
+            IEnumerable<FirebirdIndex> indexes,
+            CancellationToken cancellationToken = default)
+        {
+            foreach (var index in indexes)
+            {
+                var existing = await _connection.ExecuteAsync<int>(
+                    "SELECT COUNT(*) FROM RDB$INDICES WHERE RDB$INDEX_NAME = @name",
+                    cancellationToken,
+                    new DataParameter("name", index.Name, DataType.NVarChar));
+
+                if (existing == 0)
+                    await _connection.ExecuteAsync(index.CreateStatement, cancellationToken);
+            }
+        }
+
         public IDataProvider DataProvider => _connection.DataProvider;
 
         internal bool SupportsTagTableQueryableInsert
             => DataProvider.Name.StartsWith(LinqToDB.ProviderName.SqlServer, StringComparison.OrdinalIgnoreCase)
                || DataProvider.Name.StartsWith(LinqToDB.ProviderName.PostgreSQL, StringComparison.OrdinalIgnoreCase)
-               || DataProvider.Name.StartsWith(LinqToDB.ProviderName.SQLite, StringComparison.OrdinalIgnoreCase);
+               || DataProvider.Name.StartsWith(LinqToDB.ProviderName.SQLite, StringComparison.OrdinalIgnoreCase)
+               || IsFirebird;
 
         /// <summary>
         /// Checks whether the resolved data provider supports SQL-level string aggregation

@@ -58,6 +58,10 @@
   <ItemGroup>
     <PackageVersion Include="MySql.Data" Version="8.4.0" />
   </ItemGroup>
+  <!-- Firebird dependencies -->
+  <ItemGroup>
+    <PackageVersion Include="FirebirdSql.Data.FirebirdClient" Version="10.3.4" />
+  </ItemGroup>
   <!-- Test dependencies -->
   <ItemGroup>
     <PackageVersion Include="Akka.Hosting.TestKit" Version="$(AkkaHostingVersion)" />
