@@ -88,6 +88,8 @@ AKKA_PERSISTENCE_SQL_BENCH_ITERATIONS=3 PASSES=1 CLEAN_OUT=1 \
 
 `CLEAN_OUT=1` prints the summary and deletes the output directory (logs included) on exit.
 
+Results of the full run: [TAGTABLE-MODES-2026-12-20.md](TAGTABLE-MODES-2026-12-20.md).
+
 ## How cleanup is guaranteed
 
 - `FirebirdContainer` derives from `DockerContainer`, whose `Dispose`/`DisposeAsync` stop and force-remove the
