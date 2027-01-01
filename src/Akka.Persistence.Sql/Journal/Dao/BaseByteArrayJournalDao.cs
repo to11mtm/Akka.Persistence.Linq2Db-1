@@ -8,6 +8,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Data;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -27,6 +28,7 @@ using LanguageExt;
 using LinqToDB;
 using LinqToDB.Async;
 using LinqToDB.Data;
+using LinqToDB.Internal.DataProvider.SqlServer;
 using static LanguageExt.Prelude;
 
 namespace Akka.Persistence.Sql.Journal.Dao
@@ -39,6 +41,8 @@ namespace Akka.Persistence.Sql.Journal.Dao
         private static readonly ArrayPool<JournalRow> JournalRowPool = ArrayPool<JournalRow>.Shared;
         private readonly int _journalInsertParametersPerRow;
         private int _asQueryableInsertMaxParameters;
+        private readonly BatchedReadQueue<string, HighestNumber>? _highestSequenceNrQueue;
+        private volatile KeyTableKind _keyTableKind = KeyTableKind.Unknown;
         protected readonly JournalConfig JournalConfig;
 
         protected readonly ILoggingAdapter Logger;
@@ -70,6 +74,20 @@ namespace Akka.Persistence.Sql.Journal.Dao
             _journalInsertParametersPerRow = JournalInsertParametersPerRow(
                 _tagTableQueryableInsertMode,
                 JournalConfig.TableConfig.EventJournalTable.UseWriterUuidColumn);
+
+            var batching = config.HighestSequenceNrBatching;
+            if (batching.Enabled)
+            {
+                var parallelism = batching.ParallelismFor(connectionFactory.IsSqlite);
+                _highestSequenceNrQueue = new BatchedReadQueue<string, HighestNumber>(
+                    parallelism: parallelism,
+                    maxBatchSize: batching.BatchSize,
+                    read: ReadHighestSequenceNrs,
+                    // Same reasons as for the latest snapshots, see ByteArraySnapshotDao.
+                    offloadReads: !connectionFactory.IsSqlite || parallelism > 1,
+                    materializer: materializer,
+                    shutdownToken: shutdownToken);
+            }
 
             // Due to C# rules we have to initialize WriteQueue here
             // Keeping it here vs init function prevents accidental moving of init
@@ -109,7 +127,11 @@ namespace Akka.Persistence.Sql.Journal.Dao
                     Keep.Left).Run(Materializer);
         }
 
-        internal void CompleteWriteQueue() => WriteQueue.Complete();
+        internal void CompleteWriteQueue()
+        {
+            WriteQueue.Complete();
+            _highestSequenceNrQueue?.Dispose();
+        }
 
         public async Task<IImmutableList<Exception>> AsyncWriteMessages(
             IEnumerable<AtomicWrite> messages,
@@ -237,12 +259,152 @@ namespace Akka.Persistence.Sql.Journal.Dao
 
         public async Task<long> HighestSequenceNr(string persistenceId, long fromSequenceNr, CancellationToken cancellationToken)
         {
+            if (_highestSequenceNrQueue is not null)
+            {
+                // The caller has waited for a pending write of the same id. The queue never adds a request to a
+                // read that is already running, which could return a number from before that write.
+                var highest = await _highestSequenceNrQueue.ReadAsync(persistenceId, cancellationToken);
+
+                // The result has to be the highest number above fromSequenceNr, or 0. That is the highest number of
+                // all if it is above fromSequenceNr, so the query does not need to know fromSequenceNr.
+                return highest is not null && highest.Value > fromSequenceNr ? highest.Value : 0;
+            }
+
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, ShutdownToken);
             return await ConnectionFactory.ExecuteWithTransactionAsync(
                 ReadIsolationLevel,
                 cts.Token,
                 async (connection, token) => (await MaxSeqNumberForPersistenceIdQuery(connection, persistenceId, fromSequenceNr).MaxAsync(token))
                     .GetValueOrDefault(0));
+        }
+
+        /// <summary>
+        ///     Reads the highest sequence number of every id. All numbers come from a single statement, so it only
+        ///     needs a transaction if the user configured an isolation level.
+        /// </summary>
+        private async Task<IReadOnlyDictionary<string, HighestNumber>> ReadHighestSequenceNrs(
+            IReadOnlyList<string> persistenceIds,
+            CancellationToken cancellationToken)
+        {
+            if (ReadIsolationLevel != IsolationLevel.Unspecified)
+            {
+                return await ConnectionFactory.ExecuteWithTransactionAsync(
+                    ReadIsolationLevel,
+                    cancellationToken,
+                    (connection, token) => ReadHighestSequenceNrs(connection, persistenceIds, token));
+            }
+
+            await using var connection = ConnectionFactory.GetConnection();
+            return await ReadHighestSequenceNrs(connection, persistenceIds, cancellationToken);
+        }
+
+        private async Task<IReadOnlyDictionary<string, HighestNumber>> ReadHighestSequenceNrs(
+            AkkaDataConnection connection,
+            IReadOnlyList<string> persistenceIds,
+            CancellationToken token)
+        {
+            var highest = new Dictionary<string, HighestNumber>(persistenceIds.Count);
+
+            // A lone reader runs the same query as without batching.
+            if (persistenceIds.Count == 1)
+            {
+                if (await MaxSeqNumberForPersistenceIdQuery(connection, persistenceIds[0]).MaxAsync(token) is { } number)
+                    highest[persistenceIds[0]] = new HighestNumber(number);
+                return highest;
+            }
+
+            if (_keyTableKind == KeyTableKind.Unknown)
+                _keyTableKind = await KeyTable.DetectAsync(connection, token);
+
+            var query = KeyTable.CanContain(_keyTableKind, persistenceIds)
+                ? HighestByKeyTable(connection, persistenceIds)
+                : HighestByUnion(connection, persistenceIds);
+
+            // Found by position, because the collation of the database decides which ids are equal. Positions after
+            // the last id belong to ids that were only added to get a fixed number of them.
+            foreach (var row in await query.ToListAsync(token))
+            {
+                if (row.Position < persistenceIds.Count && (row.Journal ?? row.Metadata) is { } number)
+                    highest[persistenceIds[(int)row.Position]] = new HighestNumber(Math.Max(number, row.Metadata ?? 0));
+            }
+
+            return highest;
+        }
+
+        /// <summary>
+        ///     Databases that can read all ids from one parameter. The statement is the same for any number of ids.
+        /// </summary>
+        private IQueryable<HighestRow> HighestByKeyTable(AkkaDataConnection connection, IReadOnlyList<string> persistenceIds)
+        {
+            var ids = KeyTable.Create(connection, _keyTableKind, persistenceIds);
+            var journal = HighestSequenceNrTable<JournalRow>(connection);
+            if (!JournalConfig.DaoConfig.SqlCommonCompatibilityMode)
+            {
+                return ids.Select(
+                    id => new HighestRow
+                    {
+                        Position = id.Position,
+                        Journal = journal.Where(r => r.PersistenceId == id.Value).Max(r => (long?)r.SequenceNumber),
+                    });
+            }
+
+            var metadata = HighestSequenceNrTable<JournalMetaData>(connection);
+            return ids.Select(
+                id => new HighestRow
+                {
+                    Position = id.Position,
+                    Journal = journal.Where(r => r.PersistenceId == id.Value).Max(r => (long?)r.SequenceNumber),
+                    Metadata = metadata.Where(r => r.PersistenceId == id.Value).Max(r => (long?)r.SequenceNumber),
+                });
+        }
+
+        /// <summary>
+        ///     All other databases. One statement with a parameter for every id.
+        /// </summary>
+        private IQueryable<HighestRow> HighestByUnion(AkkaDataConnection connection, IReadOnlyList<string> persistenceIds)
+        {
+            var journal = HighestSequenceNrTable<JournalRow>(connection);
+            var metadata = HighestSequenceNrTable<JournalMetaData>(connection);
+            return KeyFilter.PadToFixedSize(persistenceIds, JournalConfig.HighestSequenceNrBatching.BatchSize)
+                .Select(
+                    (persistenceId, index) => JournalConfig.DaoConfig.SqlCommonCompatibilityMode
+                        ? connection.Context.SelectQuery(
+                            () => new HighestRow
+                            {
+                                Position = index,
+                                Journal = journal.Where(r => r.PersistenceId == persistenceId).Max(r => (long?)r.SequenceNumber),
+                                Metadata = metadata.Where(r => r.PersistenceId == persistenceId).Max(r => (long?)r.SequenceNumber),
+                            })
+                        : connection.Context.SelectQuery(
+                            () => new HighestRow
+                            {
+                                Position = index,
+                                Journal = journal.Where(r => r.PersistenceId == persistenceId).Max(r => (long?)r.SequenceNumber),
+                            }))
+                .Aggregate((queries, query) => queries.Concat(query));
+        }
+
+        /// <summary>
+        ///     SQL Server keeps the isolation level of the last transaction when a connection goes back to the pool.
+        ///     A read without a transaction therefore has to ask for the level that a transaction would have set.
+        /// </summary>
+        private ITable<T> HighestSequenceNrTable<T>(AkkaDataConnection connection) where T : class
+        {
+            var table = connection.GetTable<T>();
+            return _highestSequenceNrQueue is not null &&
+                   ReadIsolationLevel == IsolationLevel.Unspecified &&
+                   connection.DataProvider is SqlServerDataProvider
+                ? table.With("READCOMMITTED")
+                : table;
+        }
+
+        private sealed record HighestNumber(long Value);
+
+        private sealed class HighestRow
+        {
+            public long Position { get; set; }
+            public long? Journal { get; set; }
+            public long? Metadata { get; set; }
         }
 
         /// <summary>
@@ -739,56 +901,50 @@ namespace Akka.Persistence.Sql.Journal.Dao
                 : MaxSeqForPersistenceIdQueryableNativeMode(connection, persistenceId);
         }
 
-        private static IQueryable<long?> MaxSeqForPersistenceIdQueryableNativeMode(
+        private IQueryable<long?> MaxSeqForPersistenceIdQueryableNativeMode(
             AkkaDataConnection connection,
             string persistenceId)
-            => connection
-                .GetTable<JournalRow>()
+            => HighestSequenceNrTable<JournalRow>(connection)
                 .Where(r => r.PersistenceId == persistenceId)
                 .Select(r => (long?)r.SequenceNumber);
 
-        private static IQueryable<long?> MaxSeqForPersistenceIdQueryableNativeModeMinId(
+        private IQueryable<long?> MaxSeqForPersistenceIdQueryableNativeModeMinId(
             AkkaDataConnection connection,
             string persistenceId,
             long minSequenceNumber)
-            => connection
-                .GetTable<JournalRow>()
+            => HighestSequenceNrTable<JournalRow>(connection)
                 .Where(
                     r =>
                         r.PersistenceId == persistenceId &&
                         r.SequenceNumber > minSequenceNumber)
                 .Select(r => (long?)r.SequenceNumber);
 
-        private static IQueryable<long?> MaxSeqForPersistenceIdQueryableCompatibilityModeWithMinId(
+        private IQueryable<long?> MaxSeqForPersistenceIdQueryableCompatibilityModeWithMinId(
             AkkaDataConnection connection,
             string persistenceId,
             long minSequenceNumber)
-            => connection
-                .GetTable<JournalRow>()
+            => HighestSequenceNrTable<JournalRow>(connection)
                 .Where(
                     r =>
                         r.PersistenceId == persistenceId &&
                         r.SequenceNumber > minSequenceNumber)
                 .Select(r => LinqToDB.Sql.Ext.Max<long?>(r.SequenceNumber).ToValue())
                 .Union(
-                    connection
-                        .GetTable<JournalMetaData>()
+                    HighestSequenceNrTable<JournalMetaData>(connection)
                         .Where(
                             r =>
                                 r.SequenceNumber > minSequenceNumber &&
                                 r.PersistenceId == persistenceId)
                         .Select(r => LinqToDB.Sql.Ext.Max<long?>(r.SequenceNumber).ToValue()));
 
-        private static IQueryable<long?> MaxSeqForPersistenceIdQueryableCompatibilityMode(
+        private IQueryable<long?> MaxSeqForPersistenceIdQueryableCompatibilityMode(
             AkkaDataConnection connection,
             string persistenceId)
-            => connection
-                .GetTable<JournalRow>()
+            => HighestSequenceNrTable<JournalRow>(connection)
                 .Where(r => r.PersistenceId == persistenceId)
                 .Select(r => LinqToDB.Sql.Ext.Max<long?>(r.SequenceNumber).ToValue())
                 .Union(
-                    connection
-                        .GetTable<JournalMetaData>()
+                    HighestSequenceNrTable<JournalMetaData>(connection)
                         .Where(r => r.PersistenceId == persistenceId)
                         .Select(r => LinqToDB.Sql.Ext.Max<long?>(r.SequenceNumber).ToValue()));
 

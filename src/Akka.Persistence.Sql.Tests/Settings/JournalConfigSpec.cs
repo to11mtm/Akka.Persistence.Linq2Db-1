@@ -11,6 +11,7 @@ using Akka.Persistence.Sql.Config;
 using Akka.Persistence.Sql.Extensions;
 using Akka.Persistence.Sql.Journal;
 using Akka.Persistence.Sql.Journal.Dao;
+using LinqToDB;
 using Xunit;
 
 namespace Akka.Persistence.Sql.Tests.Settings
@@ -21,6 +22,30 @@ namespace Akka.Persistence.Sql.Tests.Settings
 
         public JournalConfigSpec()
             => _defaultConfig = SqlPersistence.DefaultConfiguration;
+
+        [Fact(DisplayName = "Highest sequence number batching should be read from HOCON and kept by WithDataOptions")]
+        public void HighestSequenceNrBatchingTest()
+        {
+            var defaults = _defaultConfig.GetConfig("akka.persistence.journal.sql");
+            var batching = new JournalConfig(defaults).HighestSequenceNrBatching;
+            Assert.True(batching.Enabled);
+            Assert.Equal(1, batching.ParallelismFor(isSqlite: true));
+            Assert.Equal(8, batching.ParallelismFor(isSqlite: false));
+            Assert.Equal(25, batching.BatchSize);
+
+            var custom = ConfigurationFactory
+                .ParseString("highest-sequence-nr-batching { enabled = off, parallelism = 3, batch-size = 7 }")
+                .WithFallback(defaults);
+            batching = new JournalConfig(custom).WithDataOptions(new DataOptions()).HighestSequenceNrBatching;
+            Assert.False(batching.Enabled);
+            Assert.Equal(3, batching.Parallelism);
+            Assert.Equal(7, batching.BatchSize);
+
+            var invalid = ConfigurationFactory
+                .ParseString("highest-sequence-nr-batching.batch-size = 0")
+                .WithFallback(defaults);
+            Assert.Throws<ArgumentOutOfRangeException>(() => new JournalConfig(invalid));
+        }
 
         [Fact(DisplayName = "Default journal HOCON config should contain default values")]
         public void DefaultJournalHoconConfigTest()
