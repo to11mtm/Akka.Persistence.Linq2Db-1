@@ -21,6 +21,7 @@ namespace Akka.Persistence.Sql.Config
             TableConfig = new JournalTableConfig(config);
             PluginConfig = new JournalPluginConfig(config);
             DaoConfig = new BaseByteArrayJournalDaoConfig(config);
+            HighestSequenceNrBatching = new HighestSequenceNrBatchingConfig(config);
 
             var dbConf = config.GetString(ConfigKeys.useSharedDb);
             UseSharedDb = string.IsNullOrWhiteSpace(dbConf)
@@ -45,6 +46,7 @@ namespace Akka.Persistence.Sql.Config
             JournalTableConfig tableConfig,
             IPluginConfig pluginConfig,
             BaseByteArrayJournalDaoConfig daoConfig,
+            HighestSequenceNrBatchingConfig highestSequenceNrBatching,
             string? useSharedDb,
             bool useCloneConnection,
             string defaultSerializer,
@@ -60,6 +62,7 @@ namespace Akka.Persistence.Sql.Config
             TableConfig = tableConfig;
             PluginConfig = pluginConfig;
             DaoConfig = daoConfig;
+            HighestSequenceNrBatching = highestSequenceNrBatching;
             UseSharedDb = useSharedDb;
             UseCloneConnection = useCloneConnection;
             DefaultSerializer = defaultSerializer;
@@ -77,6 +80,8 @@ namespace Akka.Persistence.Sql.Config
         public string? UseSharedDb { get; }
 
         public BaseByteArrayJournalDaoConfig DaoConfig { get; }
+
+        public HighestSequenceNrBatchingConfig HighestSequenceNrBatching { get; }
 
         /// <summary>
         ///     Flag determining in in case of event journal or metadata table missing, they should be automatically initialized.
@@ -130,6 +135,7 @@ namespace Akka.Persistence.Sql.Config
                 tableConfig ?? TableConfig,
                 pluginConfig ?? PluginConfig,
                 daoConfig ?? DaoConfig,
+                HighestSequenceNrBatching,
                 useSharedDb ?? UseSharedDb,
                 useCloneConnection ?? UseCloneConnection,
                 defaultSerializer ?? DefaultSerializer,
